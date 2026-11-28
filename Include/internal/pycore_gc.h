@@ -341,6 +341,13 @@ extern void _PyGC_Unfreeze(PyInterpreterState *interp);
 /* Number of frozen objects */
 extern Py_ssize_t _PyGC_GetFreezeCount(PyInterpreterState *interp);
 
+/* Regions (prototype): standalone GC lists outside the generations. */
+extern PyGC_Head *_PyGC_SetAllocTarget(PyInterpreterState *interp,
+                                       PyGC_Head *target);
+extern int _PyGC_AllocTargetIsDefault(PyInterpreterState *interp);
+extern void _PyGC_MergeIntoGen0(PyInterpreterState *interp, PyGC_Head *list);
+extern Py_ssize_t _PyGC_CollectList(PyThreadState *tstate, PyGC_Head *list);
+
 extern PyObject *_PyGC_GetObjects(PyInterpreterState *interp, int generation);
 extern PyObject *_PyGC_GetReferrers(PyInterpreterState *interp, PyObject *objs);
 
