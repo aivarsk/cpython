@@ -133,8 +133,11 @@ static inline void _PyObject_GC_SET_SHARED(PyObject *op) {
 #define _PyGC_PREV_MASK_FINALIZED  ((uintptr_t)1)
 /* Bit 1 is set when the object is in generation which is GCed currently. */
 #define _PyGC_PREV_MASK_COLLECTING ((uintptr_t)2)
+/* Bit 2 is set when the object is in the permanent (frozen) generation.
+ * Set by _PyGC_Freeze(), cleared by _PyGC_Unfreeze(). */
+#define _PyGC_PREV_MASK_PERMANENT  ((uintptr_t)4)
 
-#define _PyGC_PREV_SHIFT           2
+#define _PyGC_PREV_SHIFT           3
 #define _PyGC_PREV_MASK            (((uintptr_t) -1) << _PyGC_PREV_SHIFT)
 
 /* set for debugging information */

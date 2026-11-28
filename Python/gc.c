@@ -62,6 +62,12 @@ gc_is_collecting(PyGC_Head *g)
     return (g->_gc_prev & PREV_MASK_COLLECTING) != 0;
 }
 
+static inline int
+gc_is_permanent(PyGC_Head *g)
+{
+    return (g->_gc_prev & _PyGC_PREV_MASK_PERMANENT) != 0;
+}
+
 static inline void
 gc_clear_collecting(PyGC_Head *g)
 {
@@ -160,9 +166,12 @@ _gc_prev values
 
 Between collections, _gc_prev is used for doubly linked list.
 
-Lowest two bits of _gc_prev are used for flags.
+Lowest three bits of _gc_prev are used for flags.
 PREV_MASK_COLLECTING is used only while collecting and cleared before GC ends
 or _PyObject_GC_UNTRACK() is called.
+PREV_MASK_PERMANENT is set by _PyGC_Freeze() and cleared by
+_PyGC_Unfreeze(); frozen objects are not part of any collection, so it is
+never set together with gc_refs.
 
 During a collection, _gc_prev is temporary used for gc_refs, and the gc list
 is singly linked until _gc_prev is restored.
@@ -173,6 +182,8 @@ gc_refs
     subtract_refs() then adjusts gc_refs so that it equals the number of
     times an object is referenced directly from outside the generation
     being collected.
+    Full collections skip update_refs(); subtract_refs_fused() initializes
+    gc_refs lazily instead.
 
 PREV_MASK_COLLECTING
     Objects in generation being collected are marked PREV_MASK_COLLECTING in
@@ -456,6 +467,9 @@ visit_decref(PyObject *op, void *parent)
     return 0;
 }
 
+/* Defined below, next to subtract_refs_fused(). */
+static int visit_decref_fused(PyObject *op, void *parent);
+
 int
 _PyGC_VisitStackRef(_PyStackRef *ref, visitproc visit, void *arg)
 {
@@ -463,7 +477,8 @@ _PyGC_VisitStackRef(_PyStackRef *ref, visitproc visit, void *arg)
     // refcounts when computing the incoming references, but otherwise treat
     // them like normal.
     assert(!PyStackRef_IsTaggedInt(*ref));
-    if (!PyStackRef_RefcountOnObject(*ref) && (visit == visit_decref)) {
+    if (!PyStackRef_RefcountOnObject(*ref)
+        && (visit == visit_decref || visit == visit_decref_fused)) {
         return 0;
     }
     Py_VISIT(PyStackRef_AsPyObjectBorrow(*ref));
@@ -499,6 +514,77 @@ subtract_refs(PyGC_Head *containers)
                         visit_decref,
                         op);
     }
+}
+
+/* A traversal callback for subtract_refs_fused().  Membership is decided
+ * from the object header, so this is only correct when the collected set
+ * is all tracked, non-permanent objects (a full collection).
+ */
+static int
+visit_decref_fused(PyObject *op, void *parent)
+{
+    OBJECT_STAT_INC(object_visits);
+    _PyObject_ASSERT(_PyObject_CAST(parent), !_PyObject_IsFreed(op));
+
+    if (_PyObject_IS_GC(op)) {
+        if (_Py_IsImmortal(op)) {
+            return 0;
+        }
+        PyGC_Head *gc = AS_GC(op);
+        /* Not in the collected set: untracked or permanent. */
+        if (gc->_gc_next == 0 || gc_is_permanent(gc)) {
+            return 0;
+        }
+        if (!gc_is_collecting(gc)) {
+            gc_reset_refs(gc, Py_REFCNT(op));
+            _PyObject_ASSERT(op, gc_get_refs(gc) != 0);
+        }
+        gc_decref(gc);
+    }
+    return 0;
+}
+
+/* Fused update_refs() + subtract_refs() for full (oldest generation)
+ * collections: one walk instead of two.  gc_refs is initialized lazily on
+ * first encounter; membership comes from the header (see above).
+ * Returns the candidate count, like update_refs().
+ */
+static Py_ssize_t
+subtract_refs_fused(PyGC_Head *containers)
+{
+    Py_ssize_t candidates = 0;
+    /* While collecting, the list is singly linked and a stored _gc_prev
+     * may already hold gc_refs, so unlink immortals through a locally
+     * maintained prev (same discipline as move_unreachable()). */
+    PyGC_Head *prev = containers;
+    PyGC_Head *next;
+    PyGC_Head *gc = GC_NEXT(containers);
+    while (gc != containers) {
+        next = GC_NEXT(gc);
+        PyObject *op = FROM_GC(gc);
+        if (_Py_IsImmortal(op)) {
+            assert(!_Py_IsStaticImmortal(op));
+            prev->_gc_next = (uintptr_t)next;
+            gc->_gc_next = 0;
+            gc->_gc_prev &= _PyGC_PREV_MASK_FINALIZED;
+            gc = next;
+            continue;
+        }
+        if (!gc_is_collecting(gc)) {
+            gc_reset_refs(gc, Py_REFCNT(op));
+            _PyObject_ASSERT(op, gc_get_refs(gc) != 0);
+        }
+        candidates++;
+        traverseproc traverse = Py_TYPE(op)->tp_traverse;
+        (void) traverse(op,
+                        visit_decref_fused,
+                        op);
+        prev = gc;
+        gc = next;
+    }
+    // containers->_gc_prev must be the last element remained in the list.
+    containers->_gc_prev = (uintptr_t)prev;
+    return candidates;
 }
 
 /* A traversal callback for move_unreachable. */
@@ -1210,15 +1296,24 @@ by a call to 'move_legacy_finalizers'), the 'unreachable' list is not a normal
 list and we can not use most gc_list_* functions for it. */
 static inline Py_ssize_t
 deduce_unreachable(PyGC_Head *base, PyGC_Head *unreachable,
-                   Py_ssize_t *reachable) {
+                   Py_ssize_t *reachable, bool fused_membership) {
     validate_list(base, collecting_clear_unreachable_clear);
     /* Using ob_refcnt and gc_refs, calculate which objects in the
      * container set are reachable from outside the set (i.e., have a
      * refcount greater than 0 when all the references within the
      * set are taken into account).
+     *
+     * fused_membership: skip update_refs() (only valid when the collected
+     * set is all tracked, non-permanent objects, i.e. a full collection).
      */
-    Py_ssize_t candidates = update_refs(base);  // gc_prev is used for gc_refs
-    subtract_refs(base);
+    Py_ssize_t candidates;
+    if (fused_membership) {
+        candidates = subtract_refs_fused(base);
+    }
+    else {
+        candidates = update_refs(base);  // gc_prev is used for gc_refs
+        subtract_refs(base);
+    }
 
     /* Leave everything reachable from outside base in base, and move
      * everything else (in base) to unreachable.
@@ -1289,7 +1384,8 @@ handle_resurrected_objects(PyGC_Head *unreachable, PyGC_Head* still_unreachable,
     // removed so we can skip the expense of clearing the flag.
     PyGC_Head* resurrected = unreachable;
     Py_ssize_t reachable;
-    deduce_unreachable(resurrected, still_unreachable, &reachable);
+    // The resurrected set is a subset of tracked objects; no fused path.
+    deduce_unreachable(resurrected, still_unreachable, &reachable, false);
     clear_unreachable_mask(still_unreachable);
 
     // Move the resurrected objects to the old generation for future collection.
@@ -1558,7 +1654,8 @@ gc_collect_main(PyThreadState *tstate, int generation, _PyGC_Reason reason)
     validate_list(old, collecting_clear_unreachable_clear);
 
     Py_ssize_t reachable;
-    stats.candidates = deduce_unreachable(young, &unreachable, &reachable);
+    stats.candidates = deduce_unreachable(young, &unreachable, &reachable,
+                                          generation == NUM_GENERATIONS-1);
 
     /* Move reachable objects to next generation. */
     if (young != old) {
@@ -1801,14 +1898,22 @@ _PyGC_Freeze(PyInterpreterState *interp)
         gc_list_merge(GEN_HEAD(gcstate, i), &gcstate->permanent_generation.head);
         gcstate->generations[i].count = 0;
     }
+    /* Mark frozen objects for subtract_refs_fused(). */
+    PyGC_Head *perm = &gcstate->permanent_generation.head;
+    for (PyGC_Head *gc = GC_NEXT(perm); gc != perm; gc = GC_NEXT(gc)) {
+        gc->_gc_prev |= _PyGC_PREV_MASK_PERMANENT;
+    }
 }
 
 void
 _PyGC_Unfreeze(PyInterpreterState *interp)
 {
     GCState *gcstate = &interp->gc;
-    gc_list_merge(&gcstate->permanent_generation.head,
-                  GEN_HEAD(gcstate, NUM_GENERATIONS-1));
+    PyGC_Head *perm = &gcstate->permanent_generation.head;
+    for (PyGC_Head *gc = GC_NEXT(perm); gc != perm; gc = GC_NEXT(gc)) {
+        gc->_gc_prev &= ~_PyGC_PREV_MASK_PERMANENT;
+    }
+    gc_list_merge(perm, GEN_HEAD(gcstate, NUM_GENERATIONS-1));
 }
 
 Py_ssize_t

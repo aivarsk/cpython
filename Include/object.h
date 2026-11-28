@@ -114,7 +114,7 @@ whose size is determined when the object is allocated.
  * of an object pointer become available for other purposes.
  * This must be an integer literal with the value (1 << _PyGC_PREV_SHIFT), number of bytes.
  */
-#define _PyObject_MIN_ALIGNMENT 4
+#define _PyObject_MIN_ALIGNMENT 8
 
 /* Nothing is actually declared to be a PyObject, but every pointer to
  * a Python object can be cast to a PyObject*.  This is inheritance built
