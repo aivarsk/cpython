@@ -527,6 +527,153 @@ PyDoc_STRVAR(gc__doc__,
 "unfreeze() -- Unfreeze all objects in the permanent generation.\n"
 "get_freeze_count() -- Return the number of objects in the permanent generation.\n");
 
+#ifndef Py_GIL_DISABLED
+/* gc.region: prototype arena API.  A region is a standalone GC list;
+ * while active (as a context manager) new tracked allocations go into
+ * the region instead of gen0, exempting them from generation
+ * collections.  See Python/gc.c for the implementation. */
+
+typedef struct {
+    PyObject_HEAD
+    PyGC_Head head;            /* list head for the region's objects */
+    PyGC_Head *saved_target;   /* alloc target to restore on __exit__ */
+    int active;                /* currently the allocation target */
+    int merged;                /* objects already graduated to gen0 */
+} regionobject;
+
+static PyObject *
+region_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
+{
+    regionobject *self = (regionobject *)type->tp_alloc(type, 0);
+    if (self == NULL) {
+        return NULL;
+    }
+    self->head._gc_next = (uintptr_t)&self->head;
+    self->head._gc_prev = (uintptr_t)&self->head;
+    self->saved_target = NULL;
+    self->active = 0;
+    self->merged = 0;
+    return (PyObject *)self;
+}
+
+static PyObject *
+region_enter(PyObject *op, PyObject *noargs)
+{
+    regionobject *self = (regionobject *)op;
+    if (self->active) {
+        PyErr_SetString(PyExc_RuntimeError, "region is already active");
+        return NULL;
+    }
+    if (self->merged) {
+        PyErr_SetString(PyExc_RuntimeError, "region was already merged");
+        return NULL;
+    }
+    PyInterpreterState *interp = _PyInterpreterState_GET();
+    if (!_PyGC_AllocTargetIsDefault(interp)) {
+        /* Nested regions would leave saved_target pointing into another
+         * region's head, which dangles if that region is freed first. */
+        PyErr_SetString(PyExc_RuntimeError,
+                        "another gc.region is already the allocation target");
+        return NULL;
+    }
+    self->saved_target = _PyGC_SetAllocTarget(interp, &self->head);
+    self->active = 1;
+    return Py_NewRef(self);
+}
+
+static PyObject *
+region_exit(PyObject *op, PyObject *args)
+{
+    regionobject *self = (regionobject *)op;
+    if (self->active) {
+        PyInterpreterState *interp = _PyInterpreterState_GET();
+        (void)_PyGC_SetAllocTarget(interp, self->saved_target);
+        self->saved_target = NULL;
+        self->active = 0;
+    }
+    Py_RETURN_NONE;
+}
+
+static PyObject *
+region_collect(PyObject *op, PyObject *noargs)
+{
+    regionobject *self = (regionobject *)op;
+    if (self->active) {
+        PyErr_SetString(PyExc_RuntimeError,
+                        "cannot collect the active allocation target");
+        return NULL;
+    }
+    PyThreadState *tstate = _PyThreadState_GET();
+    Py_ssize_t n = _PyGC_CollectList(tstate, &self->head);
+    if (n < 0) {
+        PyErr_SetString(PyExc_RuntimeError,
+                        "garbage collection already in progress");
+        return NULL;
+    }
+    return PyLong_FromSsize_t(n);
+}
+
+static PyObject *
+region_merge(PyObject *op, PyObject *noargs)
+{
+    regionobject *self = (regionobject *)op;
+    if (self->active) {
+        PyErr_SetString(PyExc_RuntimeError,
+                        "cannot merge the active allocation target");
+        return NULL;
+    }
+    if (!self->merged) {
+        _PyGC_MergeIntoGen0(_PyInterpreterState_GET(), &self->head);
+        self->merged = 1;
+    }
+    Py_RETURN_NONE;
+}
+
+static void
+region_dealloc(PyObject *op)
+{
+    regionobject *self = (regionobject *)op;
+    PyTypeObject *tp = Py_TYPE(op);
+    PyInterpreterState *interp = _PyInterpreterState_GET();
+    if (self->active) {
+        (void)_PyGC_SetAllocTarget(interp, self->saved_target);
+    }
+    if (!self->merged && self->head._gc_next != (uintptr_t)&self->head) {
+        /* Graduate surviving objects to the normal heap. */
+        _PyGC_MergeIntoGen0(interp, &self->head);
+    }
+    PyObject_Free(self);
+    Py_DECREF(tp);
+}
+
+static PyMethodDef region_methods[] = {
+    {"collect", region_collect, METH_NOARGS,
+     "collect()\n--\n\nCollect cyclic garbage inside this region only."},
+    {"merge", region_merge, METH_NOARGS,
+     "merge()\n--\n\nMove the region's objects into the normal heap."},
+    {"__enter__", region_enter, METH_NOARGS,
+     "__enter__()\n--\n\n"},
+    {"__exit__", region_exit, METH_VARARGS,
+     "__exit__(exc_type, exc_value, traceback)\n--\n\n"},
+    {NULL, NULL}
+};
+
+static PyType_Slot region_type_slots[] = {
+    {Py_tp_new, region_new},
+    {Py_tp_dealloc, region_dealloc},
+    {Py_tp_methods, region_methods},
+    {Py_tp_doc, (char *)"region()\n--\n\nstandalone allocation region (prototype)"},
+    {0, NULL}
+};
+
+static PyType_Spec region_type_spec = {
+    .name = "gc.region",
+    .basicsize = sizeof(regionobject),
+    .flags = Py_TPFLAGS_DEFAULT,
+    .slots = region_type_slots,
+};
+#endif /* !Py_GIL_DISABLED */
+
 static PyMethodDef GcMethods[] = {
     GC_ENABLE_METHODDEF
     GC_DISABLE_METHODDEF
@@ -572,6 +719,17 @@ gcmodule_exec(PyObject *module)
     ADD_INT(DEBUG_SAVEALL);
     ADD_INT(DEBUG_LEAK);
 #undef ADD_INT
+#ifndef Py_GIL_DISABLED
+    PyObject *region_type = PyType_FromSpec(&region_type_spec);
+    if (region_type == NULL) {
+        return -1;
+    }
+    if (PyModule_AddObjectRef(module, "region", region_type) < 0) {
+        Py_DECREF(region_type);
+        return -1;
+    }
+    Py_DECREF(region_type);
+#endif
     return 0;
 }
 

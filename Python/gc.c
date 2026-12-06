@@ -1793,6 +1793,91 @@ error:
     return NULL;
 }
 
+/* --- Regions (prototype): standalone GC lists with explicit collection.
+ *
+ * A region is a PyGC_Head list head living outside the generation
+ * lists.  While a region is the allocation target, new tracked objects
+ * are linked into it instead of gen0, which also exempts them from
+ * generation collections (those only merge GEN_HEAD lists).  Collection
+ * over a region uses the classic deduce_unreachable() machinery with
+ * full-collection semantics: no promotion, survivors stay.
+ */
+
+/* Redirect new GC-tracked allocations to `target` (a list head), or
+ * restore the real gen0 when target is NULL.  Returns the previous
+ * target. */
+PyGC_Head *
+_PyGC_SetAllocTarget(PyInterpreterState *interp, PyGC_Head *target)
+{
+    GCState *gcstate = &interp->gc;
+    PyGC_Head *prev = gcstate->generation0;
+    gcstate->generation0 = (target != NULL) ? target : GEN_HEAD(gcstate, 0);
+    return prev;
+}
+
+int
+_PyGC_AllocTargetIsDefault(PyInterpreterState *interp)
+{
+    GCState *gcstate = &interp->gc;
+    return gcstate->generation0 == GEN_HEAD(gcstate, 0);
+}
+
+void
+_PyGC_MergeIntoGen0(PyInterpreterState *interp, PyGC_Head *list)
+{
+    GCState *gcstate = &interp->gc;
+    gc_list_merge(list, GEN_HEAD(gcstate, 0));
+}
+
+/* Collect a standalone region list.  Mirrors the tail of
+ * gc_collect_main() with old == the region list itself, so survivors
+ * (including resurrected objects) stay in the region.  Returns the
+ * number of collected objects, or -1 if a collection is already in
+ * progress. */
+Py_ssize_t
+_PyGC_CollectList(PyThreadState *tstate, PyGC_Head *list)
+{
+    GCState *gcstate = &tstate->interp->gc;
+    PyGC_Head unreachable;
+    PyGC_Head finalizers;
+    struct gc_generation_stats stats = {0};
+
+    int expected = 0;
+    if (!_Py_atomic_compare_exchange_int(&gcstate->collecting, &expected, 1)) {
+        return -1;
+    }
+    gcstate->frame = tstate->current_frame;
+
+    Py_ssize_t reachable;
+    stats.candidates = deduce_unreachable(list, &unreachable, &reachable);
+
+    gc_list_init(&finalizers);
+    move_legacy_finalizers(&unreachable, &finalizers);
+    move_legacy_finalizer_reachable(&finalizers);
+
+    bool needs_resurrection_check = false;
+    stats.collected += handle_weakref_callbacks(&unreachable, list,
+                                                &needs_resurrection_check);
+    finalize_garbage(tstate, &unreachable, &needs_resurrection_check);
+
+    PyGC_Head final_unreachable;
+    if (needs_resurrection_check) {
+        handle_resurrected_objects(&unreachable, &final_unreachable, list);
+    }
+    else {
+        gc_list_init(&final_unreachable);
+        gc_list_merge(&unreachable, &final_unreachable);
+    }
+    clear_weakrefs(&final_unreachable);
+    stats.collected += gc_list_size(&final_unreachable);
+    delete_garbage(tstate, gcstate, &final_unreachable, list);
+    stats.uncollectable = gc_list_size(&finalizers);
+    handle_legacy_finalizers(tstate, gcstate, &finalizers, list);
+
+    _Py_atomic_store_int(&gcstate->collecting, 0);
+    return stats.collected;
+}
+
 void
 _PyGC_Freeze(PyInterpreterState *interp)
 {
