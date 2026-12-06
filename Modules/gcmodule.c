@@ -557,8 +557,9 @@ region_new(PyTypeObject *type, PyObject *args, PyObject *kwds)
 }
 
 static PyObject *
-region_enter(regionobject *self, PyObject *noargs)
+region_enter(PyObject *op, PyObject *noargs)
 {
+    regionobject *self = (regionobject *)op;
     if (self->active) {
         PyErr_SetString(PyExc_RuntimeError, "region is already active");
         return NULL;
@@ -581,8 +582,9 @@ region_enter(regionobject *self, PyObject *noargs)
 }
 
 static PyObject *
-region_exit(regionobject *self, PyObject *args)
+region_exit(PyObject *op, PyObject *args)
 {
+    regionobject *self = (regionobject *)op;
     if (self->active) {
         PyInterpreterState *interp = _PyInterpreterState_GET();
         (void)_PyGC_SetAllocTarget(interp, self->saved_target);
@@ -593,8 +595,9 @@ region_exit(regionobject *self, PyObject *args)
 }
 
 static PyObject *
-region_collect(regionobject *self, PyObject *noargs)
+region_collect(PyObject *op, PyObject *noargs)
 {
+    regionobject *self = (regionobject *)op;
     if (self->active) {
         PyErr_SetString(PyExc_RuntimeError,
                         "cannot collect the active allocation target");
@@ -611,8 +614,9 @@ region_collect(regionobject *self, PyObject *noargs)
 }
 
 static PyObject *
-region_merge(regionobject *self, PyObject *noargs)
+region_merge(PyObject *op, PyObject *noargs)
 {
+    regionobject *self = (regionobject *)op;
     if (self->active) {
         PyErr_SetString(PyExc_RuntimeError,
                         "cannot merge the active allocation target");
@@ -626,8 +630,10 @@ region_merge(regionobject *self, PyObject *noargs)
 }
 
 static void
-region_dealloc(regionobject *self)
+region_dealloc(PyObject *op)
 {
+    regionobject *self = (regionobject *)op;
+    PyTypeObject *tp = Py_TYPE(op);
     PyInterpreterState *interp = _PyInterpreterState_GET();
     if (self->active) {
         (void)_PyGC_SetAllocTarget(interp, self->saved_target);
@@ -636,30 +642,35 @@ region_dealloc(regionobject *self)
         /* Graduate surviving objects to the normal heap. */
         _PyGC_MergeIntoGen0(interp, &self->head);
     }
-    PyObject_Del(self);
+    PyObject_Free(self);
+    Py_DECREF(tp);
 }
 
 static PyMethodDef region_methods[] = {
-    {"collect", (PyCFunction)region_collect, METH_NOARGS,
+    {"collect", region_collect, METH_NOARGS,
      "collect()\n--\n\nCollect cyclic garbage inside this region only."},
-    {"merge", (PyCFunction)region_merge, METH_NOARGS,
+    {"merge", region_merge, METH_NOARGS,
      "merge()\n--\n\nMove the region's objects into the normal heap."},
-    {"__enter__", (PyCFunction)region_enter, METH_NOARGS,
+    {"__enter__", region_enter, METH_NOARGS,
      "__enter__()\n--\n\n"},
-    {"__exit__", (PyCFunction)region_exit, METH_VARARGS,
+    {"__exit__", region_exit, METH_VARARGS,
      "__exit__(exc_type, exc_value, traceback)\n--\n\n"},
     {NULL, NULL}
 };
 
-static PyTypeObject PyGCRegion_Type = {
-    PyVarObject_HEAD_INIT(&PyType_Type, 0)
-    .tp_name = "gc.region",
-    .tp_basicsize = sizeof(regionobject),
-    .tp_dealloc = (destructor)region_dealloc,
-    .tp_flags = Py_TPFLAGS_DEFAULT,
-    .tp_methods = region_methods,
-    .tp_new = region_new,
-    .tp_doc = "region()\n--\n\nstandalone allocation region (prototype)",
+static PyType_Slot region_type_slots[] = {
+    {Py_tp_new, region_new},
+    {Py_tp_dealloc, region_dealloc},
+    {Py_tp_methods, region_methods},
+    {Py_tp_doc, (char *)"region()\n--\n\nstandalone allocation region (prototype)"},
+    {0, NULL}
+};
+
+static PyType_Spec region_type_spec = {
+    .name = "gc.region",
+    .basicsize = sizeof(regionobject),
+    .flags = Py_TPFLAGS_DEFAULT,
+    .slots = region_type_slots,
 };
 #endif /* !Py_GIL_DISABLED */
 
@@ -709,13 +720,15 @@ gcmodule_exec(PyObject *module)
     ADD_INT(DEBUG_LEAK);
 #undef ADD_INT
 #ifndef Py_GIL_DISABLED
-    if (PyType_Ready(&PyGCRegion_Type) < 0) {
+    PyObject *region_type = PyType_FromSpec(&region_type_spec);
+    if (region_type == NULL) {
         return -1;
     }
-    if (PyModule_AddObjectRef(module, "region",
-                              (PyObject *)&PyGCRegion_Type) < 0) {
+    if (PyModule_AddObjectRef(module, "region", region_type) < 0) {
+        Py_DECREF(region_type);
         return -1;
     }
+    Py_DECREF(region_type);
 #endif
     return 0;
 }

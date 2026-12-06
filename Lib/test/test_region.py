@@ -3,7 +3,10 @@ import gc
 import unittest
 import weakref
 
-from test.support import script_helper
+from test.support import Py_GIL_DISABLED, script_helper
+
+if Py_GIL_DISABLED:
+    raise unittest.SkipTest("gc.region is not available in the free-threaded build")
 
 
 class Node:
